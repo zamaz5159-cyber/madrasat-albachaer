@@ -1,0 +1,386 @@
+const SHEET_ID = '1elKbNKch31q7OFHbhqglcnbKH-FtXs3DFYRdJkpoZjE';
+const ORG_NAME = 'جمعية البشائر';
+const DAYS = ['السبت', 'الأحد', 'الاثنين', 'الثلاثاء', 'الأربعاء', 'الخميس', 'الجمعة'];
+
+// ملاحظة: الدوال التي ينتهي اسمها بـ _ خاصة، ولا يستطيع المتصفح استدعاءها
+var SS_, SHEETS_, TZ_, CACHE_ = {};
+function ss_() { return SS_ || (SS_ = SpreadsheetApp.openById(SHEET_ID)); }
+
+function doGet() {
+  return HtmlService.createHtmlOutputFromFile('index')
+    .setTitle(ORG_NAME + ' - متابعة حفظ القرآن')
+    .addMetaTag('viewport', 'width=device-width, initial-scale=1');
+}
+
+function norm_(v) {
+  return String(v === null || v === undefined ? '' : v).trim();
+}
+
+function findSheet_(name) {
+  if (!SHEETS_) SHEETS_ = ss_().getSheets().map(s => ({ name: s.getName(), sheet: s }));
+  const want = norm_(name).toLowerCase();
+  const hit = SHEETS_.find(x => norm_(x.name).toLowerCase() === want);
+  return hit ? hit.sheet : null;
+}
+
+// كل ورقة تُقرأ مرة واحدة فقط في كل طلب
+function values_(name) {
+  const key = norm_(name).toLowerCase();
+  if (!CACHE_[key]) {
+    const sh = findSheet_(name);
+    if (!sh) return null;
+    CACHE_[key] = sh.getDataRange().getValues();
+  }
+  return CACHE_[key];
+}
+
+function fmt_(v, tz) {
+  if (!(v instanceof Date)) return v;
+  return v.getFullYear() < 1901
+    ? Utilities.formatDate(v, tz, 'HH:mm')
+    : Utilities.formatDate(v, tz, 'yyyy-MM-dd');
+}
+
+function rows_(name) {
+  const data = values_(name);
+  if (!data) {
+    const names = SHEETS_.map(x => '[' + x.name + ']').join(' ');
+    throw new Error('لا توجد ورقة باسم: ' + name + ' | الأوراق الموجودة: ' + names);
+  }
+  if (data.length < 2) return [];
+  const headers = data[0].map(norm_);
+  const tz = TZ_ || (TZ_ = ss_().getSpreadsheetTimeZone());
+  return data.slice(1)
+    .filter(r => r.some(v => v !== ''))
+    .map(r => {
+      const o = {};
+      headers.forEach((h, i) => { o[h] = fmt_(r[i], tz); });
+      return o;
+    });
+}
+
+function clean_(v) {
+  return typeof v === 'string' && /^[=+\-@]/.test(v) ? "'" + v : v;
+}
+
+function who_(code) {
+  if (!norm_(code)) return null;
+  const a = rows_('Accounts').find(x => norm_(x.code) === norm_(code));
+  if (!a) return null;
+  return { code: norm_(a.code), name: norm_(a.name), role: norm_(a.role).toLowerCase() };
+}
+
+function isStaff_(acc) {
+  return !!acc && (acc.role === 'admin' || acc.role === 'teacher');
+}
+
+function requireStaff_(code) {
+  const acc = who_(code);
+  if (!isStaff_(acc)) throw new Error('غير مصرح لك');
+  return acc;
+}
+
+function visibleStudents_(acc) {
+  const all = rows_('Students');
+  if (acc.role === 'admin') return all;
+  if (acc.role === 'teacher') return all.filter(s => norm_(s.teacher_code) === acc.code);
+  if (acc.role === 'parent') return all.filter(s => norm_(s.parent_code) === acc.code);
+  return [];
+}
+
+function parentRows_() {
+  const data = values_('Accounts');
+  if (!data) return [];
+  const h = data[0].map(norm_);
+  const ni = h.indexOf('name');
+  const ri = h.indexOf('role');
+  const out = [];
+  for (let i = 1; i < data.length; i++) {
+    if (norm_(data[i][ri]).toLowerCase() === 'parent') {
+      out.push({ row: i + 1, name: norm_(data[i][ni]) });
+    }
+  }
+  return out;
+}
+
+function parentByRow_(row) {
+  const data = values_('Accounts');
+  const r = Number(row);
+  if (!data || !r || r < 2 || r > data.length) throw new Error('ولي الأمر غير موجود');
+  const obj = {};
+  data[0].map(norm_).forEach((h, i) => { obj[h] = data[r - 1][i]; });
+  if (norm_(obj.role).toLowerCase() !== 'parent') throw new Error('ولي الأمر غير موجود');
+  return { code: norm_(obj.code), name: norm_(obj.name) };
+}
+
+function appendObj_(sheetName, obj) {
+  const sh = findSheet_(sheetName);
+  if (!sh) throw new Error('لا توجد ورقة باسم ' + sheetName);
+  const headers = sh.getRange(1, 1, 1, sh.getLastColumn()).getValues()[0].map(norm_);
+  sh.appendRow(headers.map(h => obj[h] !== undefined ? obj[h] : ''));
+  delete CACHE_[norm_(sheetName).toLowerCase()];
+}
+
+// يوقف تجربة الأرقام واحداً بعد واحد
+function login_(code) {
+  if (!PARENT_CODE.test(norm_(code))) {
+    const staff = who_(code);
+    return staff ? { acc: staff } : { error: 'الرمز غير صحيح' };
+  }
+  const lock = LockService.getScriptLock();
+  lock.waitLock(20000);
+  try {
+    const cache = CacheService.getScriptCache();
+    const fails = Number(cache.get('fails') || 0);
+    if (fails >= MAX_FAILS) return { error: 'محاولات خاطئة كثيرة. أعد المحاولة بعد 6 ساعات', blocked: true };
+    const acc = who_(code);
+    if (acc) return { acc: acc };
+    cache.put('fails', String(fails + 1), 21600);
+    return { error: 'الرمز غير صحيح' };
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+function getData(code) {
+  const res = login_(code);
+  if (res.error) return res;
+  const acc = res.acc;
+
+  const accounts = rows_('Accounts');
+  const nameOf = c => {
+    const a = accounts.find(x => norm_(x.code) === norm_(c));
+    return a ? norm_(a.name) : '';
+  };
+
+  const students = visibleStudents_(acc).map(s => ({
+    id: norm_(s.id),
+    name: norm_(s.name),
+    teacher_code: norm_(s.teacher_code),
+    teacher_name: nameOf(s.teacher_code),
+    parent_name: isStaff_(acc) ? nameOf(s.parent_code) : ''
+  }));
+
+  const ids = new Set(students.map(s => s.id));
+  const pick = n => rows_(n).filter(r => ids.has(norm_(r.student_id)));
+
+  let schedule = [];
+  if (findSheet_('Schedule')) {
+    const tcodes = new Set(students.map(s => s.teacher_code));
+    if (acc.role === 'teacher') tcodes.add(acc.code);
+    schedule = rows_('Schedule')
+      .filter(r => acc.role === 'admin' || tcodes.has(norm_(r.teacher_code)))
+      .map(r => ({
+        id: norm_(r.id),
+        teacher_code: norm_(r.teacher_code),
+        teacher_name: nameOf(r.teacher_code),
+        day: norm_(r.day),
+        start: norm_(r.start_time),
+        end: norm_(r.end_time),
+        group: norm_(r.group_name),
+        place: norm_(r.place),
+        notes: norm_(r.notes)
+      }));
+  }
+
+  const teachers = acc.role === 'admin'
+    ? accounts.filter(a => norm_(a.role).toLowerCase() === 'teacher')
+        .map(a => ({ code: norm_(a.code), name: norm_(a.name) }))
+    : [];
+
+  return {
+    user: { code: acc.code, name: acc.name, role: acc.role },
+    students: students,
+    memo: pick('Memorization'),
+    att: pick('Attendance'),
+    beh: pick('Behavior'),
+    schedule: schedule,
+    teachers: teachers,
+    parents: isStaff_(acc) ? parentRows_() : []
+  };
+}
+
+function requireStudentAccess_(acc, studentId) {
+  if (acc.role === 'parent') throw new Error('غير مصرح لك');
+  const ok = visibleStudents_(acc).some(s => norm_(s.id) === norm_(studentId));
+  if (!ok) throw new Error('هذا الطالب غير مسجل لك');
+}
+
+function addMemo(code, sid, surah, ayah, type, grade) {
+  const acc = requireStaff_(code);
+  requireStudentAccess_(acc, sid);
+  if (!norm_(surah)) throw new Error('اسم السورة مطلوب');
+  appendObj_('Memorization', {
+    date: new Date(),
+    student_id: norm_(sid),
+    surah: clean_(norm_(surah)),
+    ayah: clean_(norm_(ayah)),
+    type: norm_(type),
+    grade: norm_(grade)
+  });
+  return true;
+}
+
+function addAttendance(code, sid, status) {
+  const acc = requireStaff_(code);
+  requireStudentAccess_(acc, sid);
+  appendObj_('Attendance', { date: new Date(), student_id: norm_(sid), status: norm_(status) });
+  return true;
+}
+
+function addBehavior(code, sid, note, positive) {
+  const acc = requireStaff_(code);
+  requireStudentAccess_(acc, sid);
+  if (!norm_(note)) throw new Error('اكتب الملاحظة');
+  appendObj_('Behavior', {
+    date: new Date(),
+    student_id: norm_(sid),
+    note: clean_(norm_(note)),
+    positive: positive === true
+  });
+  return true;
+}
+
+function canManage_(acc, teacherCode) {
+  if (acc.role === 'admin') return true;
+  if (acc.role === 'teacher') return norm_(teacherCode) === acc.code;
+  return false;
+}
+
+function addSchedule(code, teacherCode, day, start, end, group, place, notes) {
+  const acc = requireStaff_(code);
+  const tc = acc.role === 'teacher' ? acc.code : norm_(teacherCode);
+  if (!canManage_(acc, tc)) throw new Error('غير مصرح لك');
+  if (!DAYS.includes(norm_(day))) throw new Error('اليوم غير صحيح');
+  if (!norm_(group)) throw new Error('اسم الحلقة مطلوب');
+  const data = values_('Schedule');
+  if (!data) throw new Error('لا توجد ورقة باسم Schedule');
+  const headers = data[0].map(norm_);
+  const missing = ['id', 'teacher_code', 'day', 'start_time', 'end_time', 'group_name', 'place', 'notes']
+    .filter(h => headers.indexOf(h) === -1);
+  if (missing.length) throw new Error('عناوين ناقصة في ورقة Schedule: ' + missing.join(', '));
+  appendObj_('Schedule', {
+    id: Utilities.getUuid().slice(0, 8),
+    teacher_code: tc,
+    day: norm_(day),
+    // ' تحفظ الوقت كنص حتى لا يغيّره Google Sheets
+    start_time: norm_(start) ? "'" + norm_(start) : '',
+    end_time: norm_(end) ? "'" + norm_(end) : '',
+    group_name: clean_(norm_(group)),
+    place: clean_(norm_(place)),
+    notes: clean_(norm_(notes))
+  });
+  return true;
+}
+
+function deleteSchedule(code, id) {
+  const acc = requireStaff_(code);
+  const sh = findSheet_('Schedule');
+  if (!sh) throw new Error('لا توجد ورقة باسم Schedule');
+  const data = sh.getDataRange().getValues();
+  const headers = data[0].map(norm_);
+  const idC = headers.indexOf('id');
+  const tC = headers.indexOf('teacher_code');
+  for (let i = data.length - 1; i >= 1; i--) {
+    if (norm_(data[i][idC]) === norm_(id)) {
+      if (!canManage_(acc, data[i][tC])) throw new Error('غير مصرح لك بحذف هذه الحلقة');
+      sh.deleteRow(i + 1);
+      return true;
+    }
+  }
+  throw new Error('الحلقة غير موجودة');
+}
+
+// رموز الأولياء: المدير يرى الكل، والمعلم يرى أولياء طلابه فقط
+function getParentCodes(code) {
+  const acc = requireStaff_(code);
+  const students = visibleStudents_(acc);
+  return rows_('Accounts')
+    .filter(a => norm_(a.role).toLowerCase() === 'parent')
+    .map((a, i) => ({
+      no: i + 1,
+      name: norm_(a.name),
+      code: norm_(a.code),
+      students: students.filter(s => norm_(s.parent_code) === norm_(a.code)).map(s => norm_(s.name)).join('، ')
+    }))
+    .filter(p => acc.role === 'admin' || p.students);
+}
+
+// رمز الولي: 4 أرقام عشوائية (من 0001 إلى 9999)
+var PARENT_CODE = /^\d{4}$/;
+var MAX_FAILS = 20; // محاولات خاطئة قبل التوقيف 6 ساعات
+
+function newParentCode_(used) {
+  let c;
+  do {
+    c = String(1 + Math.floor(Math.random() * 9999)).padStart(4, '0');
+  } while (used.indexOf(c) !== -1);
+  return c;
+}
+
+function addParent(code, name) {
+  requireStaff_(code);
+  const n = norm_(name);
+  if (!n) throw new Error('اكتب اسم ولي الأمر');
+  const lock = LockService.getScriptLock(); // حتى لا يأخذ وليّان نفس الرمز
+  lock.waitLock(20000);
+  try {
+    CACHE_ = {};
+    const c = newParentCode_(rows_('Accounts').map(a => norm_(a.code)));
+    appendObj_('Accounts', { code: "'" + c, name: clean_(n), role: 'parent' });
+    SpreadsheetApp.flush();
+    return c;
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+// للمدير: تحويل رموز الأولياء القديمة إلى 4 أرقام (في Accounts و Students)
+function renumberParents(code) {
+  if (requireStaff_(code).role !== 'admin') throw new Error('غير مصرح لك');
+  const lock = LockService.getScriptLock();
+  lock.waitLock(20000);
+  try {
+    CACHE_ = {};
+    const acc = values_('Accounts');
+    const stu = values_('Students');
+    const ah = acc[0].map(norm_), sh = stu[0].map(norm_);
+    const codeC = ah.indexOf('code'), roleC = ah.indexOf('role'), pC = sh.indexOf('parent_code');
+    if (codeC < 0 || roleC < 0 || pC < 0) throw new Error('أعمدة ناقصة في الجدول');
+    const used = acc.map(r => norm_(r[codeC]));
+    let changed = 0;
+    for (let i = 1; i < acc.length; i++) {
+      const old = norm_(acc[i][codeC]);
+      if (norm_(acc[i][roleC]).toLowerCase() !== 'parent' || PARENT_CODE.test(old)) continue;
+      const c = newParentCode_(used);
+      used.push(c);
+      for (let k = 1; k < stu.length; k++) {
+        if (old && norm_(stu[k][pC]) === old) findSheet_('Students').getRange(k + 1, pC + 1).setValue("'" + c);
+      }
+      findSheet_('Accounts').getRange(i + 1, codeC + 1).setValue("'" + c);
+      changed++;
+    }
+    SpreadsheetApp.flush();
+    return changed;
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+function addStudent(code, name, parentRow, teacherCode) {
+  const acc = requireStaff_(code);
+  if (!norm_(name)) throw new Error('اكتب اسم الطالب');
+  const tc = acc.role === 'teacher' ? acc.code : norm_(teacherCode);
+  const teacher = rows_('Accounts').find(a => norm_(a.code) === tc && norm_(a.role).toLowerCase() === 'teacher');
+  if (!teacher) throw new Error('المعلم غير صحيح');
+  const parent = parentByRow_(parentRow);
+  const ids = rows_('Students').map(s => Number(norm_(s.id))).filter(n => !isNaN(n) && n > 0);
+  const nextId = ids.length ? Math.max.apply(null, ids) + 1 : 1;
+  appendObj_('Students', {
+    id: nextId,
+    name: clean_(norm_(name)),
+    teacher_code: tc,
+    parent_code: parent.code
+  });
+  return true;
+}
